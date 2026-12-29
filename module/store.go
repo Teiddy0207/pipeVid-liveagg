@@ -3,6 +3,7 @@ package module
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -116,7 +117,7 @@ func loadSessions(ctx context.Context, tx pgx.Tx, events []Event) ([]Session, er
 	seen := map[string]bool{}
 	var channels []string
 	for _, ev := range events {
-		if !seen[ev.LivestreamID] {
+		if !seen[ev.LivestreamID] && uuidOrEmpty(ev.LivestreamID) != "" {
 			seen[ev.LivestreamID] = true
 			channels = append(channels, ev.LivestreamID)
 		}
@@ -126,7 +127,7 @@ func loadSessions(ctx context.Context, tx pgx.Tx, events []Event) ([]Session, er
 	rows, err := tx.Query(ctx,
 		`SELECT id, livestream_id, started_at, ended_at
 		 FROM live_sessions
-		 WHERE livestream_id = ANY($1)
+		 WHERE livestream_id = ANY($1::text[]::uuid[])
 		   AND started_at <= $2
 		   AND (ended_at IS NULL OR ended_at >= $3)`,
 		channels, hi, lo)
@@ -146,6 +147,17 @@ func loadSessions(ctx context.Context, tx pgx.Tx, events []Event) ([]Session, er
 	return sessions, rows.Err()
 }
 
+var uuidPattern = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
+
+// uuidOrEmpty drops an ID that is not a UUID: one bad value would make
+// PostgreSQL reject the whole batch, again on every retry.
+func uuidOrEmpty(id string) string {
+	if uuidPattern.MatchString(id) {
+		return id
+	}
+	return ""
+}
+
 func insertChats(ctx context.Context, tx pgx.Tx, chats []ChatRow) error {
 	if len(chats) == 0 {
 		return nil
@@ -155,12 +167,15 @@ func insertChats(ctx context.Context, tx pgx.Tx, chats []ChatRow) error {
 	names, avatars, texts := make([]string, n), make([]string, n), make([]string, n)
 	ats := make([]time.Time, n)
 	for i, c := range chats {
-		eventIDs[i], sessionIDs[i], userIDs[i] = c.EventID, c.SessionID, c.UserID
+		eventIDs[i], sessionIDs[i], userIDs[i] = c.EventID, c.SessionID, uuidOrEmpty(c.UserID)
 		names[i], avatars[i], texts[i], ats[i] = c.Username, c.Avatar, c.Text, c.At
 	}
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO live_chat_messages (event_id, session_id, user_id, username, avatar, text, created_at)
-		 SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::timestamptz[])
+		 SELECT c.event_id, c.session_id, u.id, c.username, c.avatar, c.text, c.created_at
+		 FROM unnest($1::text[], $2::text[]::uuid[], $3::text[], $4::text[], $5::text[], $6::text[], $7::timestamptz[])
+		      AS c(event_id, session_id, user_id, username, avatar, text, created_at)
+		 LEFT JOIN users u ON u.id = NULLIF(c.user_id, '')::uuid
 		 ON CONFLICT (event_id) WHERE event_id IS NOT NULL DO NOTHING`,
 		eventIDs, sessionIDs, userIDs, names, avatars, texts, ats); err != nil {
 		return fmt.Errorf("insert chat messages: %w", err)
@@ -184,7 +199,7 @@ func upsertStats(ctx context.Context, tx pgx.Tx, deltas []StatDelta) error {
 	}
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO live_session_stats AS st (session_id, hearts, chat_messages, last_event_at)
-		 SELECT * FROM unnest($1::text[], $2::bigint[], $3::bigint[], $4::timestamptz[])
+		 SELECT * FROM unnest($1::text[]::uuid[], $2::bigint[], $3::bigint[], $4::timestamptz[])
 		 ON CONFLICT (session_id) DO UPDATE SET
 		   hearts        = st.hearts + EXCLUDED.hearts,
 		   chat_messages = st.chat_messages + EXCLUDED.chat_messages,
@@ -199,9 +214,9 @@ func upsertStats(ctx context.Context, tx pgx.Tx, deltas []StatDelta) error {
 	if len(chatted) > 0 {
 		if _, err := tx.Exec(ctx,
 			`UPDATE live_session_stats st SET unique_chatters = (
-			   SELECT COUNT(DISTINCT COALESCE(NULLIF(m.user_id, ''), 'name:' || m.username))
+			   SELECT COUNT(DISTINCT COALESCE(m.user_id::text, 'name:' || m.username))
 			   FROM live_chat_messages m WHERE m.session_id = st.session_id)
-			 WHERE st.session_id = ANY($1)`, chatted); err != nil {
+			 WHERE st.session_id = ANY($1::text[]::uuid[])`, chatted); err != nil {
 			return fmt.Errorf("update unique chatters: %w", err)
 		}
 	}

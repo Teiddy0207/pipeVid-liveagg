@@ -39,22 +39,24 @@ func TestApply_RedeliveredBatchCountsOnce(t *testing.T) {
 	ctx := context.Background()
 
 	suffix := fmt.Sprint(time.Now().UnixNano())
-	lsID, sessID := "lagt-ls-"+suffix, "lagt-s-"+suffix
 	start := time.Now().UTC().Add(-time.Minute).Truncate(time.Millisecond)
-	var userID string
+	var userID, lsID, sessID string
+	if err := store.Pool.QueryRow(ctx, `SELECT gen_random_uuid()::text, gen_random_uuid()::text`).Scan(&lsID, &sessID); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.Pool.QueryRow(ctx,
 		`INSERT INTO users (id, username, email, password_hash)
 		 VALUES (gen_random_uuid(), 'lagt-' || $1, 'lagt-' || $1 || '@t.local', 'x') RETURNING id::text`, suffix).
 		Scan(&userID); err != nil {
 		t.Fatal(err)
 	}
-	exec(`INSERT INTO livestreams (id, user_id, stream_key) VALUES ($1, $2, $1)`, lsID, userID)
+	exec(`INSERT INTO livestreams (id, user_id, stream_key) VALUES ($1, $2, $3)`, lsID, userID, "lagt-"+suffix)
 	exec(`INSERT INTO live_sessions (id, livestream_id, started_at) VALUES ($1, $2, $3)`, sessID, lsID, start)
 	t.Cleanup(func() {
 		exec(`DELETE FROM live_processed_events WHERE event_id LIKE $1`, suffix+"-%")
 		exec(`DELETE FROM live_sessions WHERE id = $1`, sessID) // cascades to stats and chat lines
 		exec(`DELETE FROM livestreams WHERE id = $1`, lsID)
-		exec(`DELETE FROM users WHERE id = $1::uuid`, userID)
+		exec(`DELETE FROM users WHERE id = $1`, userID)
 	})
 
 	var events []Event
@@ -63,16 +65,18 @@ func TestApply_RedeliveredBatchCountsOnce(t *testing.T) {
 			LivestreamID: lsID, At: start.Add(time.Duration(i+1) * time.Second)})
 	}
 	events = append(events,
-		Event{ID: suffix + "-c1", Type: TypeChat, LivestreamID: lsID, UserID: "a", Username: "a", Text: "1", At: start.Add(10 * time.Second)},
+		Event{ID: suffix + "-c1", Type: TypeChat, LivestreamID: lsID, UserID: userID, Username: "a", Text: "1", At: start.Add(10 * time.Second)},
 		Event{ID: suffix + "-c2", Type: TypeChat, LivestreamID: lsID, UserID: "b", Username: "b", Text: "2", At: start.Add(11 * time.Second)},
-		Event{ID: suffix + "-c3", Type: TypeChat, LivestreamID: lsID, UserID: "a", Username: "a", Text: "3", At: start.Add(12 * time.Second)},
+		Event{ID: suffix + "-c3", Type: TypeChat, LivestreamID: lsID, UserID: userID, Username: "a", Text: "3", At: start.Add(12 * time.Second)},
+		// Malformed IDs ("b" above, this channel) must not fail the whole batch.
+		Event{ID: suffix + "-bad", Type: TypeHeart, LivestreamID: "not-a-uuid", At: start.Add(13 * time.Second)},
 	)
 
 	res, err := store.Apply(ctx, events)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Fresh != 8 || res.Hearts != 5 || res.Chats != 3 {
+	if res.Fresh != 9 || res.Hearts != 5 || res.Chats != 3 || res.Unmatched != 1 {
 		t.Fatalf("first apply = %+v", res)
 	}
 
@@ -81,7 +85,7 @@ func TestApply_RedeliveredBatchCountsOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Fresh != 0 || res.Duplicates != 8 {
+	if res.Fresh != 0 || res.Duplicates != 9 {
 		t.Fatalf("redelivery should be a no-op, got %+v", res)
 	}
 
